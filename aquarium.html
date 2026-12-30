@@ -41,6 +41,7 @@
       import { BubbleLayer } from './js/aquarium/bubbles.js'
       import { JumpEmojiLayer } from './js/aquarium/jumpemoji.js'
       import { PlecoLayer } from './js/aquarium/pleco.js'
+      import { FireworksLayer } from './js/aquarium/fireworks.js'
 
       // Default values.
       let tickerId = 3000000347298
@@ -78,6 +79,7 @@
         new JumpEmojiLayer(canvas, jumpEmoji),
         new FishLayer(canvas, timeoutWindow * 1000),
         new PlecoLayer(canvas),
+        new FireworksLayer(canvas),
       ]
       let aquarium = new TickerAnimation(canvas, tickerId, layers, {
         corsProxy: CORS_PROXY,
