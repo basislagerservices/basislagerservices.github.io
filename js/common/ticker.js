@@ -35,11 +35,12 @@ export class Ticker extends Logging {
   static #RECONNECT_JITTER = 0.5
   static #CONNECTION_POLL_INTERVAL = 30 * 1000
   static #INIT_POSTINGS_DELAY = 1000
+  static #RECONNECT_DELAY = 1000
 
   constructor(tickerId, { initPostings = 100, initThreads = 10, corsProxy = '', sessionId = null } = {}) {
     super()
     this.tickerId = tickerId
-    this.webSocket = null
+    this.abortController = null
     this.initPostings = initPostings
     this.initThreads = initThreads
     this.corsProxy = corsProxy && !corsProxy.endsWith('/') ? `${corsProxy}/` : corsProxy
@@ -62,8 +63,8 @@ export class Ticker extends Logging {
    * connection is closed.
    */
   async connect() {
-    this.#closeWebSocket()
-    await this.#connectWebSocket()
+    this.#closeConnection()
+    await this.#connectLongPolling()
     await this.#initializePostings()
 
     if (this.intervalId === null)
@@ -72,57 +73,103 @@ export class Ticker extends Logging {
 
   async #checkTimeout() {
     const timeout = Ticker.#CONNECTION_TIMEOUT * (1 + Ticker.#RECONNECT_JITTER * Math.random())
-    if (this.webSocket === null) {
-      this.warn('Socket not connected. Connecting now...')
-      await this.#connectWebSocket()
+    if (this.abortController === null) {
+      this.warn('Not connected. Connecting now...')
+      await this.connect()
     } else if (Date.now() > this.lastActivity + timeout) {
-      this.warn('Connection timed out. Closing...')
-      this.#closeWebSocket()
+      this.warn('Connection timed out. Reconnecting...')
+      this.#closeConnection()
+      await this.#connectLongPolling()
     }
   }
 
-  /** Establish a connection to the ticker websocket. */
-  async #connectWebSocket() {
-    const negUrl = this.corsProxy + hubUrl('/negotiate')
-    const connResp = await retryFetch(negUrl, this.fetchConfig)
-    const connData = await connResp.json()
+  /** Establish a connection to the ticker via SignalR long polling. */
+  async #connectLongPolling() {
+    const controller = new AbortController()
+    this.abortController = controller
+    const connection = await this.#startConnection()
+    if (controller.signal.aborted) return
+    this.#pollLoop(controller, connection).catch((err) => {
+      if (!controller.signal.aborted) this.error('Long polling failed:', err)
+    })
+  }
+
+  /** Run the SignalR negotiate/connect/start handshake. */
+  async #startConnection() {
+    const common = {
+      clientProtocol: '1.5',
+      connectionData: '[{"name": "reporthub"}]',
+      lbid: this.tickerId,
+    }
+
+    const negUrl = this.corsProxy + hubUrl('/negotiate') + '?' + new URLSearchParams(common)
+    const connData = await (await retryFetch(negUrl, this.fetchConfig)).json()
 
     const payload = {
-      transport: 'webSockets',
-      clientProtocol: '1.5',
-      lbid: this.tickerId,
-      v: '1.0.8907.26570',
+      ...common,
+      transport: 'longPolling',
       connectionToken: connData.ConnectionToken,
-      connectionData: '[{"name": "reporthub"}]',
-      tid: '10',
     }
-    let connUrl = hubUrl('/connect')
-    connUrl.protocol = 'wss:'
-    connUrl = connUrl + '?' + new URLSearchParams(payload)
-    const ws = new WebSocket(connUrl)
+    const query = '?' + new URLSearchParams(payload)
 
-    // Enable the web socket on the server side when it is connected.
-    ws.onopen = async (_event) => {
-      let startUrl = new URL(this.corsProxy + hubUrl('/start'))
-      startUrl = startUrl + '?' + new URLSearchParams(payload)
-      await retryFetch(startUrl, this.fetchConfig)
+    const connectUrl = this.corsProxy + hubUrl('/connect') + query
+    const connectData = await (await retryFetch(connectUrl, this.fetchConfig)).json()
+    this.#handleLiveMessage(connectData)
+
+    const startUrl = this.corsProxy + hubUrl('/start') + query
+    await retryFetch(startUrl, this.fetchConfig)
+
+    return {
+      payload,
+      messageId: connectData.C,
+      groupsToken: connectData.G,
     }
-
-    // Parse message and call appropriate handlers with sanitized messages.
-    ws.onmessage = (event) => this.#handleLiveMessage(event)
-    this.webSocket = ws
   }
 
-  #closeWebSocket() {
-    if (this.webSocket === null) return
-    this.webSocket.close()
-    this.webSocket.onmessage = null
-    this.webSocket.onopen = null
-    this.webSocket = null
+  /** Continuously poll the SignalR hub for new messages. */
+  async #pollLoop(controller, { payload, messageId, groupsToken }) {
+    while (!controller.signal.aborted) {
+      const pollParams = { ...payload }
+      if (messageId) pollParams.messageId = messageId
+      if (groupsToken) pollParams.groupsToken = groupsToken
+
+      const pollUrl = this.corsProxy + hubUrl('/poll') + '?' + new URLSearchParams(pollParams)
+      let reconnect = true
+      try {
+        const resp = await fetch(pollUrl, { ...this.fetchConfig.fetchArgs, signal: controller.signal })
+        if (!resp.ok) {
+          this.warn(`Poll request failed with status ${resp.status}. Reconnecting...`)
+        } else {
+          const msg = await resp.json()
+          if (msg.C !== undefined) messageId = msg.C
+          if (msg.G !== undefined) groupsToken = msg.G
+          this.#handleLiveMessage(msg)
+          reconnect = Boolean(msg.D)
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) this.warn('Poll request failed. Reconnecting...', err)
+      }
+
+      if (controller.signal.aborted) break
+      if (reconnect) {
+        await sleep(Ticker.#RECONNECT_DELAY)
+        if (controller.signal.aborted) break
+        const connection = await this.#startConnection()
+        payload = connection.payload
+        messageId = connection.messageId
+        groupsToken = connection.groupsToken
+      }
+    }
   }
 
-  #handleLiveMessage(event) {
-    const data = JSON.parse(event.data)
+  #closeConnection() {
+    if (this.abortController === null) return
+    this.abortController.abort()
+    this.abortController = null
+  }
+
+  /** Parse message and call appropriate handlers with sanitized messages. */
+  #handleLiveMessage(data) {
     for (const ea of data.M || []) {
       if (ea.M === 'addPostings' || ea.M === 'updateVotes') {
         this.lastActivity = Date.now()
